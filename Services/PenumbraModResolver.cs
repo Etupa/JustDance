@@ -11,7 +11,8 @@ public sealed record ResolvedModAssets(
     string? StartPapPath,
     string? LoopPapPath,
     bool IsLoopHint,
-    Dictionary<string, List<string>> EffectiveOptions);
+    Dictionary<string, List<string>> EffectiveOptions,
+    List<string> ActiveScdGamePaths);
 
 public sealed record ModMusicGroupInfo(
     string GroupName,
@@ -81,15 +82,23 @@ public static class PenumbraModResolver
             CollectActiveFileMappings(modRoot, effectiveOptions, activeFiles);
 
         var bodyPaps = new List<(string gamePath, string diskPath)>();
+        var activeScdGamePaths = new List<string>();
 
         foreach (var (gamePath, diskRel) in activeFiles)
         {
+            var fullDisk = Path.Combine(modRoot, diskRel.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar));
+            if (gamePath.EndsWith(".scd", StringComparison.OrdinalIgnoreCase))
+            {
+                if (File.Exists(fullDisk))
+                    activeScdGamePaths.Add(gamePath);
+                continue;
+            }
+
             if (!gamePath.EndsWith(".pap", StringComparison.OrdinalIgnoreCase))
                 continue;
             if (IsFacialOrNonBodyPath(gamePath))
                 continue;
 
-            var fullDisk = Path.Combine(modRoot, diskRel.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar));
             if (File.Exists(fullDisk))
                 bodyPaps.Add((gamePath, fullDisk));
         }
@@ -131,7 +140,7 @@ public static class PenumbraModResolver
             startPath = null;
         }
 
-        return new ResolvedModAssets(startPath, loopPath, isLoopHint, effectiveOptions);
+        return new ResolvedModAssets(startPath, loopPath, isLoopHint, effectiveOptions, activeScdGamePaths);
     }
 
     /// <summary>
