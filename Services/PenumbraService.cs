@@ -1,6 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
 using Dalamud.Plugin.Services;
@@ -20,6 +24,11 @@ public sealed record PenumbraModInfo(
 public sealed class PenumbraService : IDisposable
 {
     private const int TabTypeMods = 1;
+    private static readonly TimeSpan PriorityCacheTtl = TimeSpan.FromMinutes(5);
+    private const double FrameworkSliceBudgetMs = 2.0;
+
+    private readonly Dictionary<Guid, (int Priority, DateTime ComputedAtUtc)> overridePriorityCache = new();
+    private readonly object priorityCacheLock = new();
 
     private readonly IDalamudPluginInterface pluginInterface;
     private readonly IPluginLog log;
@@ -144,8 +153,68 @@ public sealed class PenumbraService : IDisposable
     }
 
     /// <summary>
-    /// Queries Penumbra's live virtual folder organization via GetModPath.V5 and organization.json.
+    /// Queries Penumbra's live virtual folder organization in time-sliced framework batches
+    /// and reads organization.json on a background thread so large mod lists never hitch a frame.
     /// </summary>
+    public async Task<(List<PenumbraModInfo> mods, HashSet<string> folders)> GetPenumbraHierarchyAsync(
+        IFramework framework,
+        CancellationToken cancellationToken = default)
+    {
+        var mods = new List<PenumbraModInfo>();
+        var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        bool available = await framework.RunOnFrameworkThread(EnsureAvailable);
+        if (!available)
+            return (mods, folders);
+
+        var orgFoldersTask = Task.Run(ReadOrganizationFolders, cancellationToken);
+        var modList = await framework.RunOnFrameworkThread(GetModList);
+
+        var entries = modList
+            .Where(kv =>
+                !string.Equals(kv.Key, AnimationPlaybackService.SwapModName, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(kv.Key, "_EncoreEmoteSwap", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        int index = 0;
+        while (index < entries.Count)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            index = await framework.RunOnFrameworkThread(() =>
+            {
+                var sw = Stopwatch.StartNew();
+                int i = index;
+                while (i < entries.Count)
+                {
+                    var (modDir, modName) = entries[i++];
+                    var (folder, sortName) = GetModVirtualFolder(modDir, modName);
+                    mods.Add(new PenumbraModInfo(modDir, modName, folder, sortName));
+                    AddFolderAncestors(folder, folders);
+
+                    if (sw.Elapsed.TotalMilliseconds >= FrameworkSliceBudgetMs)
+                        break;
+                }
+                return i;
+            });
+        }
+
+        foreach (var extraFolder in await orgFoldersTask)
+            AddFolderAncestors(extraFolder, folders);
+
+        return (mods, folders);
+    }
+
+    public void InvalidatePriorityCache(Guid? collectionId = null)
+    {
+        lock (priorityCacheLock)
+        {
+            if (collectionId.HasValue)
+                overridePriorityCache.Remove(collectionId.Value);
+            else
+                overridePriorityCache.Clear();
+        }
+    }
     public (List<PenumbraModInfo> mods, HashSet<string> folders) GetPenumbraHierarchy()
     {
         var mods = new List<PenumbraModInfo>();
@@ -402,6 +471,93 @@ public sealed class PenumbraService : IDisposable
             log.Warning($"[Penumbra] OpenMainWindow('{modDirectory}') failed: {ex.Message}");
             return false;
         }
+    }
+
+    /// <summary>
+    /// Computes a priority strictly above every mod in the given collection, cached per collection
+    /// and scanned in time-sliced framework batches so playback clicks never stall.
+    /// </summary>
+    public async Task<int> GetOverridePriorityAsync(
+        IFramework framework,
+        Guid collectionId,
+        string? excludeModDirectory = null,
+        int minModPriority = 0,
+        CancellationToken cancellationToken = default)
+    {
+        const int baseline = 1_000_000;
+        long floorTarget = Math.Max(baseline, (long)minModPriority + 10_000);
+
+        lock (priorityCacheLock)
+        {
+            if (overridePriorityCache.TryGetValue(collectionId, out var cached) &&
+                (DateTime.UtcNow - cached.ComputedAtUtc) < PriorityCacheTtl)
+            {
+                return (int)Math.Min(Math.Max(cached.Priority, floorTarget), int.MaxValue - 1);
+            }
+        }
+
+        bool ready = await framework.RunOnFrameworkThread(() =>
+            EnsureAvailable() && getModListSubscriber != null && getCurrentModSettingsSubscriber != null);
+        if (!ready)
+            return (int)Math.Min(floorTarget, int.MaxValue - 1);
+
+        var modList = await framework.RunOnFrameworkThread(GetModList);
+        var entries = modList.ToList();
+        long highest = Math.Max(0, minModPriority);
+        int index = 0;
+
+        try
+        {
+            while (index < entries.Count)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                index = await framework.RunOnFrameworkThread(() =>
+                {
+                    var sw = Stopwatch.StartNew();
+                    int i = index;
+                    while (i < entries.Count)
+                    {
+                        var (modDir, modName) = entries[i++];
+                        if (!string.IsNullOrEmpty(excludeModDirectory) &&
+                            string.Equals(modDir, excludeModDirectory, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        var (code, settings) = getCurrentModSettingsSubscriber!.InvokeFunc(collectionId, modDir, modName, true);
+                        if (code == 0 && settings.HasValue && settings.Value.Item1)
+                        {
+                            long prio = settings.Value.Item2;
+                            if (prio > highest)
+                                highest = prio;
+                        }
+
+                        if (sw.Elapsed.TotalMilliseconds >= FrameworkSliceBudgetMs)
+                            break;
+                    }
+                    return i;
+                });
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            log.Debug($"[Penumbra] Failed to scan priorities: {ex.Message}");
+        }
+
+        long target = Math.Max(baseline, highest + 10_000);
+        int result = (int)Math.Min(target, int.MaxValue - 1);
+
+        lock (priorityCacheLock)
+        {
+            overridePriorityCache[collectionId] = (result, DateTime.UtcNow);
+        }
+
+        return result;
     }
 
     /// <summary>

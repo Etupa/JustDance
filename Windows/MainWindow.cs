@@ -71,7 +71,7 @@ public sealed class MainWindow : Window
     public override void OnOpen()
     {
         base.OnOpen();
-        playbackService.RefreshModOptionStates();
+        playbackService.RefreshModOptionStatesAsync();
     }
 
     public override void Draw()
@@ -439,7 +439,7 @@ public sealed class MainWindow : Window
 
         if (entry.PinnedControls.Count > 0)
         {
-            snapshot = playbackService.GetModSettingsSnapshot(entry);
+            snapshot = playbackService.GetModSettingsSnapshotCached(entry);
             float checkBoxChromeW = ImGui.GetFrameHeight() + ImGui.GetStyle().ItemInnerSpacing.X + 4f;
             for (int pi = 0; pi < entry.PinnedControls.Count; pi++)
             {

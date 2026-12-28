@@ -56,9 +56,11 @@ public sealed class FolderScannerService
         {
             try
             {
-                var (modRootDir, hierarchy, collection) = await framework.RunOnFrameworkThread(() =>
+                PenumbraModResolver.InvalidateCache();
+                penumbraService.InvalidatePriorityCache();
+
+                var (modRootDir, collection) = await framework.RunOnFrameworkThread(() =>
                     (penumbraService.GetModDirectory(),
-                     penumbraService.GetPenumbraHierarchy(),
                      penumbraService.GetCurrentCollection()));
 
                 if (scanGeneration != generation)
@@ -71,18 +73,77 @@ public sealed class FolderScannerService
                     return;
                 }
 
+                var hierarchy = await penumbraService.GetPenumbraHierarchyAsync(framework);
+                if (scanGeneration != generation)
+                    return;
+
                 var matchingMods = hierarchy.mods
                     .Where(m => IsModInsidePenumbraFolder(m.PenumbraFolder, normalizedFolder))
                     .OrderBy(m => m.PenumbraFolder, StringComparer.OrdinalIgnoreCase)
                     .ThenBy(m => m.ModName, StringComparer.OrdinalIgnoreCase)
                     .ToList();
 
-                var scannedMods = DiscoverDanceMods(modRootDir, normalizedFolder, matchingMods, generation);
+                var discoveredMods = DiscoverDanceMods(modRootDir, normalizedFolder, matchingMods, generation);
                 if (scanGeneration != generation)
                     return;
 
+                var collectionId = collection.success ? collection.collectionId : Guid.Empty;
+                var musicSettingsByMod = new Dictionary<string, IReadOnlyDictionary<string, List<string>>?>(StringComparer.OrdinalIgnoreCase);
+
+                if (collectionId != Guid.Empty)
+                {
+                    var musicMods = discoveredMods.Where(d => d.MusicGroup != null).ToList();
+                    int idx = 0;
+                    while (idx < musicMods.Count)
+                    {
+                        if (scanGeneration != generation)
+                            return;
+
+                        idx = await framework.RunOnFrameworkThread(() =>
+                        {
+                            var sw = System.Diagnostics.Stopwatch.StartNew();
+                            int i = idx;
+                            while (i < musicMods.Count)
+                            {
+                                var mod = musicMods[i++].Mod;
+                                var (ok, _, _, opts) = penumbraService.GetCurrentModSettings(collectionId, mod.ModDirectory, mod.ModName);
+                                musicSettingsByMod[mod.ModDirectory] = ok ? opts : null;
+
+                                if (sw.Elapsed.TotalMilliseconds >= 2.0)
+                                    break;
+                            }
+                            return i;
+                        });
+                    }
+                }
+
+                if (scanGeneration != generation)
+                    return;
+
+                // Resolve music states and valid group metadata on the background thread
+                // so ApplyScanResults on the framework thread does zero disk I/O.
+                var resolvedItems = discoveredMods
+                    .Select(item =>
+                    {
+                        var modDirPath = Path.Combine(modRootDir, item.Mod.ModDirectory);
+                        bool musicEnabled = false;
+                        string? activeOnOpt = null;
+                        if (item.MusicGroup != null)
+                        {
+                            musicSettingsByMod.TryGetValue(item.Mod.ModDirectory, out var penOpts);
+                            var effectiveSel = PenumbraModResolver.GetEffectiveGroupSelection(modDirPath, item.MusicGroup.GroupName, penOpts);
+                            activeOnOpt = effectiveSel.FirstOrDefault(s =>
+                                item.MusicGroup.OnOptions.Contains(s, StringComparer.OrdinalIgnoreCase));
+                            musicEnabled = activeOnOpt != null;
+                        }
+
+                        var meta = PenumbraModResolver.GetModGroupsMetadata(modDirPath);
+                        return new ResolvedDanceMod(item.Mod, item.PenumbraSubfolders, item.MusicGroup, musicEnabled, activeOnOpt, meta);
+                    })
+                    .ToList();
+
                 var summary = await framework.RunOnFrameworkThread(() =>
-                    ApplyScanResults(normalizedFolder, modRootDir, collection.success ? collection.collectionId : Guid.Empty, matchingMods.Count, scannedMods));
+                    ApplyScanResults(normalizedFolder, matchingMods.Count, resolvedItems));
 
                 if (scanGeneration == generation)
                 {
@@ -112,39 +173,50 @@ public sealed class FolderScannerService
         List<string> PenumbraSubfolders,
         ModMusicGroupInfo? MusicGroup);
 
+    private sealed record ResolvedDanceMod(
+        PenumbraModInfo Mod,
+        List<string> PenumbraSubfolders,
+        ModMusicGroupInfo? MusicGroup,
+        bool MusicEnabled,
+        string? ActiveOnOption,
+        List<ModGroupMetadata> GroupMetadata);
+
     private List<ScannedDanceMod> DiscoverDanceMods(
         string modRootDir,
         string selectedPenumbraFolder,
         List<PenumbraModInfo> matchingMods,
         int generation)
     {
-        var results = new List<ScannedDanceMod>();
+        var results = new ScannedDanceMod?[matchingMods.Count];
+        int found = 0;
 
-        foreach (var mod in matchingMods)
+        Parallel.For(0, matchingMods.Count, new ParallelOptions
+        {
+            MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 2, 2, 4),
+        }, i =>
         {
             if (scanGeneration != generation)
-                return results;
+                return;
 
+            var mod = matchingMods[i];
             var modPhysicalDir = Path.Combine(modRootDir, mod.ModDirectory);
             if (!PenumbraModResolver.HasAnyBodyPap(modPhysicalDir))
-                continue;
+                return;
 
             var musicGroup = PenumbraModResolver.DetectMusicGroup(modPhysicalDir);
             var relSegments = GetRelativePenumbraSegments(mod.PenumbraFolder, selectedPenumbraFolder);
 
-            results.Add(new ScannedDanceMod(mod, relSegments, musicGroup));
-            DiscoveredCount = results.Count;
-        }
+            results[i] = new ScannedDanceMod(mod, relSegments, musicGroup);
+            DiscoveredCount = Interlocked.Increment(ref found);
+        });
 
-        return results;
+        return results.Where(r => r != null).Select(r => r!).ToList();
     }
 
     private string ApplyScanResults(
         string selectedPenumbraFolder,
-        string modRootDir,
-        Guid collectionId,
         int matchedModCount,
-        List<ScannedDanceMod> scannedMods)
+        List<ResolvedDanceMod> scannedMods)
     {
         configuration.SelectedPenumbraFolder = selectedPenumbraFolder;
 
@@ -164,31 +236,12 @@ public sealed class FolderScannerService
         {
             seenMods.Add(item.Mod.ModDirectory);
 
-            var modDirPath = Path.Combine(modRootDir, item.Mod.ModDirectory);
-            IReadOnlyDictionary<string, List<string>>? penOpts = null;
-            if (collectionId != Guid.Empty && item.MusicGroup != null)
-            {
-                var (ok, _, _, opts) = penumbraService.GetCurrentModSettings(collectionId, item.Mod.ModDirectory, item.Mod.ModName);
-                if (ok)
-                    penOpts = opts;
-            }
-
-            bool musicEnabled = false;
-            string? activeOnOpt = null;
-            if (item.MusicGroup != null)
-            {
-                var effectiveSel = PenumbraModResolver.GetEffectiveGroupSelection(modDirPath, item.MusicGroup.GroupName, penOpts);
-                activeOnOpt = effectiveSel.FirstOrDefault(s =>
-                    item.MusicGroup.OnOptions.Contains(s, StringComparer.OrdinalIgnoreCase));
-                musicEnabled = activeOnOpt != null;
-            }
-
             if (existingByModDir.TryGetValue(item.Mod.ModDirectory, out var existing))
             {
                 existing.ModName = item.Mod.ModName;
                 existing.PenumbraFolder = item.Mod.PenumbraFolder;
-                PruneInvalidPinnedControls(existing, modDirPath);
-                ApplyMusicInfo(existing, item.MusicGroup, musicEnabled, activeOnOpt);
+                PruneInvalidPinnedControls(existing, item.GroupMetadata);
+                ApplyMusicInfo(existing, item.MusicGroup, item.MusicEnabled, item.ActiveOnOption);
                 updatedCount++;
                 continue;
             }
@@ -213,7 +266,7 @@ public sealed class FolderScannerService
                 LoopMode = PlaybackLoopMode.Auto,
                 AddedAt = DateTime.UtcNow,
             };
-            ApplyMusicInfo(newEntry, item.MusicGroup, musicEnabled, activeOnOpt);
+            ApplyMusicInfo(newEntry, item.MusicGroup, item.MusicEnabled, item.ActiveOnOption);
             configuration.Entries.Add(newEntry);
             addedCount++;
         }
@@ -233,13 +286,9 @@ public sealed class FolderScannerService
         return summary;
     }
 
-    private static void PruneInvalidPinnedControls(DanceEntry entry, string modDirPath)
+    private static void PruneInvalidPinnedControls(DanceEntry entry, List<ModGroupMetadata> meta)
     {
-        if (entry.PinnedControls.Count == 0)
-            return;
-
-        var meta = PenumbraModResolver.GetModGroupsMetadata(modDirPath);
-        if (meta.Count == 0)
+        if (entry.PinnedControls.Count == 0 || meta.Count == 0)
             return;
 
         entry.PinnedControls.RemoveAll(p =>

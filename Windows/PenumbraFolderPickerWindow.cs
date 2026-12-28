@@ -2,9 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
+using System.Threading;
+using System.Threading.Tasks;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Windowing;
+using Dalamud.Plugin.Services;
 using JustDance.Services;
 
 namespace JustDance.Windows;
@@ -29,18 +32,26 @@ public sealed class PenumbraFolderPickerWindow : Window
     }
 
     private readonly PenumbraService penumbraService;
+    private readonly IFramework framework;
     private readonly Action<string> onFolderSelected;
 
-    private readonly List<TreeNode> rootNodes = new();
+    private List<TreeNode> rootNodes = new();
     private int totalModCount;
     private string selectedPath = "";
     private string filterText = "";
     private string? errorMessage;
+    private bool isLoading;
+    private int refreshGeneration;
+    private CancellationTokenSource? refreshCts;
 
-    public PenumbraFolderPickerWindow(PenumbraService penumbraService, Action<string> onFolderSelected)
+    public PenumbraFolderPickerWindow(
+        PenumbraService penumbraService,
+        IFramework framework,
+        Action<string> onFolderSelected)
         : base("Select Penumbra Folder###JustDancePenumbraFolderPicker")
     {
         this.penumbraService = penumbraService;
+        this.framework = framework;
         this.onFolderSelected = onFolderSelected;
 
         Size = new Vector2(460f, 500f);
@@ -55,68 +66,108 @@ public sealed class PenumbraFolderPickerWindow : Window
     public void Open(string? currentSelection)
     {
         selectedPath = currentSelection ?? "";
-        RefreshFolders();
         IsOpen = true;
+        RefreshFoldersAsync();
     }
 
-    private void RefreshFolders()
+    private void RefreshFoldersAsync()
     {
-        rootNodes.Clear();
-        totalModCount = 0;
+        refreshCts?.Cancel();
+        refreshCts?.Dispose();
+        refreshCts = new CancellationTokenSource();
+        var ct = refreshCts.Token;
+        var generation = Interlocked.Increment(ref refreshGeneration);
+
         errorMessage = null;
 
         if (!penumbraService.EnsureAvailable())
         {
+            rootNodes = new List<TreeNode>();
+            totalModCount = 0;
+            isLoading = false;
             errorMessage = "Penumbra IPC is not available.";
             return;
         }
 
-        var (mods, folders) = penumbraService.GetPenumbraHierarchy();
-        totalModCount = mods.Count;
+        isLoading = true;
 
-        var directCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        foreach (var mod in mods)
+        Task.Run(async () =>
         {
-            if (string.IsNullOrEmpty(mod.PenumbraFolder))
-                continue;
-            directCounts[mod.PenumbraFolder] = directCounts.GetValueOrDefault(mod.PenumbraFolder) + 1;
-        }
-
-        var nodeMap = new Dictionary<string, TreeNode>(StringComparer.OrdinalIgnoreCase);
-        foreach (var folderPath in folders.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
-        {
-            var parts = folderPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
-            string current = "";
-            TreeNode? parent = null;
-
-            foreach (var part in parts)
+            try
             {
-                current = string.IsNullOrEmpty(current) ? part : $"{current}/{part}";
-                if (!nodeMap.TryGetValue(current, out var node))
-                {
-                    node = new TreeNode
-                    {
-                        FullPath = current,
-                        Name = part,
-                        DirectModCount = directCounts.GetValueOrDefault(current),
-                        IsExpanded = !current.Contains('/'), // Expand top-level Penumbra folders by default
-                    };
-                    nodeMap[current] = node;
+                var (mods, folders) = await penumbraService.GetPenumbraHierarchyAsync(framework, ct);
+                if (ct.IsCancellationRequested || refreshGeneration != generation)
+                    return;
 
-                    if (parent == null)
-                        rootNodes.Add(node);
-                    else
-                        parent.Children.Add(node);
+                var directCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                foreach (var mod in mods)
+                {
+                    if (string.IsNullOrEmpty(mod.PenumbraFolder))
+                        continue;
+                    directCounts[mod.PenumbraFolder] = directCounts.GetValueOrDefault(mod.PenumbraFolder) + 1;
                 }
 
-                parent = node;
+                var newRoots = new List<TreeNode>();
+                var nodeMap = new Dictionary<string, TreeNode>(StringComparer.OrdinalIgnoreCase);
+                foreach (var folderPath in folders.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+                {
+                    var parts = folderPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                    string current = "";
+                    TreeNode? parent = null;
+
+                    foreach (var part in parts)
+                    {
+                        current = string.IsNullOrEmpty(current) ? part : $"{current}/{part}";
+                        if (!nodeMap.TryGetValue(current, out var node))
+                        {
+                            node = new TreeNode
+                            {
+                                FullPath = current,
+                                Name = part,
+                                DirectModCount = directCounts.GetValueOrDefault(current),
+                                IsExpanded = !current.Contains('/'), // Expand top-level Penumbra folders by default
+                            };
+                            nodeMap[current] = node;
+
+                            if (parent == null)
+                                newRoots.Add(node);
+                            else
+                                parent.Children.Add(node);
+                        }
+
+                        parent = node;
+                    }
+                }
+
+                foreach (var root in newRoots)
+                    ComputeTotalsAndSort(root);
+
+                newRoots.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+
+                await framework.RunOnFrameworkThread(() =>
+                {
+                    if (refreshGeneration != generation)
+                        return;
+                    rootNodes = newRoots;
+                    totalModCount = mods.Count;
+                    errorMessage = null;
+                    isLoading = false;
+                });
             }
-        }
-
-        foreach (var root in rootNodes)
-            ComputeTotalsAndSort(root);
-
-        rootNodes.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                await framework.RunOnFrameworkThread(() =>
+                {
+                    if (refreshGeneration != generation)
+                        return;
+                    errorMessage = $"Failed to load Penumbra folders: {ex.Message}";
+                    isLoading = false;
+                });
+            }
+        }, ct);
     }
 
     private static int ComputeTotalsAndSort(TreeNode node)
@@ -136,8 +187,12 @@ public sealed class PenumbraFolderPickerWindow : Window
         ImGui.InputTextWithHint("##PenumbraFolderFilter", "Filter Penumbra folders...", ref filterText, 128);
 
         ImGui.SameLine();
-        if (ImGui.Button("Refresh", new Vector2(68f, 0f)))
-            RefreshFolders();
+        if (isLoading)
+            ImGui.BeginDisabled();
+        if (ImGui.Button(isLoading ? "..." : "Refresh", new Vector2(68f, 0f)))
+            RefreshFoldersAsync();
+        if (isLoading)
+            ImGui.EndDisabled();
 
         ImGui.Spacing();
 
@@ -146,12 +201,19 @@ public sealed class PenumbraFolderPickerWindow : Window
 
         if (ImGui.BeginChild("PenumbraFolderTree", new Vector2(0f, listH), true))
         {
-            if (!string.IsNullOrEmpty(errorMessage))
+            if (isLoading && rootNodes.Count == 0)
+            {
+                ImGui.TextColored(MutedText, "Loading Penumbra folders...");
+            }
+            else if (!string.IsNullOrEmpty(errorMessage))
             {
                 ImGui.TextColored(new Vector4(1f, 0.45f, 0.45f, 1f), errorMessage);
             }
             else
             {
+                if (isLoading)
+                    ImGui.TextColored(MutedText, "Refreshing Penumbra folders...");
+
                 bool rootSelected = string.IsNullOrEmpty(selectedPath);
                 if (ImGui.Selectable($"<All Penumbra Mods> ({totalModCount} mods)##root", rootSelected, ImGuiSelectableFlags.AllowDoubleClick))
                 {

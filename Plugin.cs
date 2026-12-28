@@ -53,7 +53,7 @@ public sealed class Plugin : IDalamudPlugin
         PlaybackService = new AnimationPlaybackService(
             PluginInterface, Framework, ObjectTable, DataManager, Log, Configuration, PenumbraService);
 
-        FolderPickerWindow = new PenumbraFolderPickerWindow(PenumbraService, OnPenumbraFolderSelected);
+        FolderPickerWindow = new PenumbraFolderPickerWindow(PenumbraService, Framework, OnPenumbraFolderSelected);
         ModSettingsWindow = new ModSettingsWindow(Configuration, PenumbraService, PlaybackService);
         MainWindow = new MainWindow(
             Configuration, PenumbraService, ScannerService, PlaybackService, FolderPickerWindow, ModSettingsWindow);

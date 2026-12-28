@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -68,6 +69,38 @@ public static class PenumbraModResolver
         ["c1801"] = new[] { "c0801", "c0201", "c1401", "c0401", "c0601", "c0101" },
     };
 
+    private sealed record ParsedOption(
+        string Name,
+        Dictionary<string, string> Files,
+        bool HasScd);
+
+    private sealed record ParsedGroup(
+        string GroupName,
+        bool IsMulti,
+        int GroupType,
+        string Description,
+        int Priority,
+        List<int> DefaultIndices,
+        List<string> DefaultSelectedOptions,
+        List<string> OptionNames,
+        List<ParsedOption> Options);
+
+    private sealed record ParsedModData(
+        Dictionary<string, string> DefaultFiles,
+        List<ParsedGroup> Groups,
+        ModMusicGroupInfo? MusicGroup,
+        List<ModGroupMetadata> GroupMetadata);
+
+    private static readonly ConcurrentDictionary<string, ParsedModData> ModDataCache = new(StringComparer.OrdinalIgnoreCase);
+
+    public static void InvalidateCache(string? modRoot = null)
+    {
+        if (string.IsNullOrEmpty(modRoot))
+            ModDataCache.Clear();
+        else
+            ModDataCache.TryRemove(modRoot, out _);
+    }
+
     public static ResolvedModAssets Resolve(
         string modRoot,
         IReadOnlyDictionary<string, List<string>>? penumbraOptions,
@@ -79,7 +112,7 @@ public static class PenumbraModResolver
             : new Dictionary<string, List<string>>(StringComparer.Ordinal);
 
         if (!string.IsNullOrEmpty(modRoot) && Directory.Exists(modRoot))
-            CollectActiveFileMappings(modRoot, effectiveOptions, activeFiles);
+            CollectActiveFileMappings(GetParsedModData(modRoot), effectiveOptions, activeFiles);
 
         var bodyPaps = new List<(string gamePath, string diskPath)>();
         var activeScdGamePaths = new List<string>();
@@ -152,70 +185,7 @@ public static class PenumbraModResolver
         if (string.IsNullOrEmpty(modRoot) || !Directory.Exists(modRoot))
             return null;
 
-        foreach (var group in EnumerateAllGroups(modRoot))
-        {
-            if (!group.TryGetProperty("Name", out var nameProp))
-                continue;
-            var groupName = nameProp.GetString() ?? "";
-            if (string.IsNullOrWhiteSpace(groupName))
-                continue;
-
-            var groupType = group.TryGetProperty("Type", out var t) ? (t.GetString() ?? "Single") : "Single";
-            bool isMulti = string.Equals(groupType, "Multi", StringComparison.OrdinalIgnoreCase);
-
-            if (!group.TryGetProperty("Options", out var optsProp) || optsProp.ValueKind != JsonValueKind.Array)
-                continue;
-
-            var onOptions = new List<string>();
-            var offCandidates = new List<string>();
-            var allOptionNames = new List<string>();
-
-            foreach (var opt in optsProp.EnumerateArray())
-            {
-                if (opt.ValueKind != JsonValueKind.Object)
-                    continue;
-                var optName = opt.TryGetProperty("Name", out var n) ? n.GetString() : null;
-                if (string.IsNullOrWhiteSpace(optName))
-                    continue;
-
-                allOptionNames.Add(optName);
-
-                if (OptionContainsScd(opt))
-                    onOptions.Add(optName);
-                else
-                    offCandidates.Add(optName);
-            }
-
-            if (onOptions.Count == 0)
-                continue;
-
-            // Only treat Single groups as toggleable if there is an option without .scd (e.g. "Off").
-            // Multi groups can always be toggled by checking/unchecking the .scd option(s).
-            string? offOption = null;
-            if (!isMulti)
-            {
-                if (offCandidates.Count == 0)
-                    continue;
-
-                offOption = offCandidates.FirstOrDefault(o =>
-                    o.Equals("Off", StringComparison.OrdinalIgnoreCase) ||
-                    o.Equals("None", StringComparison.OrdinalIgnoreCase) ||
-                    o.Equals("Mute", StringComparison.OrdinalIgnoreCase) ||
-                    o.Equals("Disabled", StringComparison.OrdinalIgnoreCase)) ?? offCandidates[0];
-            }
-
-            var defaultIndices = GetDefaultIndices(group, isMulti);
-            var defaultSelected = new List<string>();
-            foreach (var idx in defaultIndices)
-            {
-                if (idx >= 0 && idx < allOptionNames.Count)
-                    defaultSelected.Add(allOptionNames[idx]);
-            }
-
-            return new ModMusicGroupInfo(groupName, isMulti, onOptions, offOption, defaultSelected);
-        }
-
-        return null;
+        return GetParsedModData(modRoot).MusicGroup;
     }
 
     /// <summary>
@@ -223,56 +193,10 @@ public static class PenumbraModResolver
     /// </summary>
     public static List<ModGroupMetadata> GetModGroupsMetadata(string modRoot)
     {
-        var results = new List<ModGroupMetadata>();
         if (string.IsNullOrEmpty(modRoot) || !Directory.Exists(modRoot))
-            return results;
+            return new List<ModGroupMetadata>();
 
-        foreach (var group in EnumerateAllGroups(modRoot))
-        {
-            if (!group.TryGetProperty("Name", out var nameProp))
-                continue;
-            var groupName = nameProp.GetString() ?? "";
-            if (string.IsNullOrWhiteSpace(groupName))
-                continue;
-
-            var groupTypeStr = group.TryGetProperty("Type", out var t) ? (t.GetString() ?? "Single") : "Single";
-            int groupType = groupTypeStr.ToLowerInvariant() switch
-            {
-                "multi" => 1,
-                "imc" => 2,
-                "combining" => 3,
-                _ => 0,
-            };
-            bool isMulti = groupType == 1;
-            var description = group.TryGetProperty("Description", out var d) ? (d.GetString() ?? "") : "";
-
-            var optionNames = new List<string>();
-            if (group.TryGetProperty("Options", out var optsProp) && optsProp.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var opt in optsProp.EnumerateArray())
-                {
-                    if (opt.ValueKind != JsonValueKind.Object)
-                        continue;
-                    var optName = opt.TryGetProperty("Name", out var n) ? n.GetString() : null;
-                    if (!string.IsNullOrWhiteSpace(optName))
-                        optionNames.Add(optName);
-                }
-            }
-
-            var defaultIndices = GetDefaultIndices(group, isMulti);
-            var defaults = new List<string>();
-            foreach (var idx in defaultIndices)
-            {
-                if (idx >= 0 && idx < optionNames.Count)
-                    defaults.Add(optionNames[idx]);
-            }
-            if (!isMulti && defaults.Count == 0 && optionNames.Count > 0)
-                defaults.Add(optionNames[0]);
-
-            results.Add(new ModGroupMetadata(groupName, isMulti, groupType, description, optionNames, defaults));
-        }
-
-        return results;
+        return new List<ModGroupMetadata>(GetParsedModData(modRoot).GroupMetadata);
     }
 
     public static List<string> GetEffectiveGroupSelection(
@@ -289,33 +213,10 @@ public static class PenumbraModResolver
 
         if (!string.IsNullOrEmpty(modRoot) && Directory.Exists(modRoot))
         {
-            foreach (var group in EnumerateAllGroups(modRoot))
-            {
-                if (!group.TryGetProperty("Name", out var n) ||
-                    !string.Equals(n.GetString(), groupName, StringComparison.Ordinal))
-                    continue;
-
-                var groupType = group.TryGetProperty("Type", out var t) ? (t.GetString() ?? "Single") : "Single";
-                bool isMulti = string.Equals(groupType, "Multi", StringComparison.OrdinalIgnoreCase);
-
-                var names = new List<string>();
-                if (group.TryGetProperty("Options", out var optsProp) && optsProp.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var opt in optsProp.EnumerateArray())
-                    {
-                        var optName = opt.TryGetProperty("Name", out var on) ? on.GetString() : null;
-                        names.Add(optName ?? "");
-                    }
-                }
-
-                var result = new List<string>();
-                foreach (var idx in GetDefaultIndices(group, isMulti))
-                {
-                    if (idx >= 0 && idx < names.Count && !string.IsNullOrEmpty(names[idx]))
-                        result.Add(names[idx]);
-                }
-                return result;
-            }
+            var data = GetParsedModData(modRoot);
+            var group = data.Groups.FirstOrDefault(g => string.Equals(g.GroupName, groupName, StringComparison.Ordinal));
+            if (group != null)
+                return new List<string>(group.DefaultSelectedOptions);
         }
 
         return new List<string>();
@@ -480,73 +381,40 @@ public static class PenumbraModResolver
         return m.Success ? m.Groups[1].Value.ToLowerInvariant() : null;
     }
 
-    private static List<JsonElement> EnumerateAllGroups(string modRoot)
-    {
-        var results = new List<JsonElement>();
-        var metaPath = Path.Combine(modRoot, "meta.json");
+    private static ParsedModData GetParsedModData(string modRoot)
+        => ModDataCache.GetOrAdd(modRoot, ParseModData);
 
+    private static ParsedModData ParseModData(string modRoot)
+    {
+        var defaultFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var rawGroups = new List<ParsedGroup>();
+        bool parsedV4 = false;
+
+        var metaPath = Path.Combine(modRoot, "meta.json");
         if (File.Exists(metaPath))
         {
             try
             {
-                using var doc = JsonDocument.Parse(File.ReadAllText(metaPath));
-                var root = doc.RootElement;
-                if (root.ValueKind == JsonValueKind.Object &&
-                    root.TryGetProperty("FileVersion", out var ver) &&
-                    ver.ValueKind == JsonValueKind.Number &&
-                    ver.GetInt32() >= 4 &&
-                    root.TryGetProperty("Groups", out var groupsProp) &&
-                    groupsProp.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var g in groupsProp.EnumerateArray())
-                    {
-                        if (g.ValueKind == JsonValueKind.Object)
-                            results.Add(g.Clone());
-                    }
-                    return results.OrderBy(GetGroupPriority).ToList();
-                }
-            }
-            catch
-            {
-            }
-        }
-
-        foreach (var groupFile in Directory.EnumerateFiles(modRoot, "group_*.json", SearchOption.TopDirectoryOnly))
-        {
-            try
-            {
-                using var doc = JsonDocument.Parse(File.ReadAllText(groupFile));
-                if (doc.RootElement.ValueKind == JsonValueKind.Object)
-                    results.Add(doc.RootElement.Clone());
-            }
-            catch
-            {
-            }
-        }
-
-        return results.OrderBy(GetGroupPriority).ToList();
-    }
-
-    private static void CollectActiveFileMappings(
-        string modRoot,
-        Dictionary<string, List<string>> effectiveOptions,
-        Dictionary<string, string> activeFiles)
-    {
-        var metaPath = Path.Combine(modRoot, "meta.json");
-        JsonElement? v4Meta = null;
-
-        if (File.Exists(metaPath))
-        {
-            try
-            {
-                using var doc = JsonDocument.Parse(File.ReadAllText(metaPath));
+                using var doc = JsonDocument.Parse(File.ReadAllBytes(metaPath));
                 var root = doc.RootElement;
                 if (root.ValueKind == JsonValueKind.Object &&
                     root.TryGetProperty("FileVersion", out var ver) &&
                     ver.ValueKind == JsonValueKind.Number &&
                     ver.GetInt32() >= 4)
                 {
-                    v4Meta = root.Clone();
+                    parsedV4 = true;
+                    if (root.TryGetProperty("DefaultData", out var defaultData) && defaultData.ValueKind == JsonValueKind.Object)
+                        MergeFilesObject(defaultData, defaultFiles);
+
+                    if (root.TryGetProperty("Groups", out var groupsProp) && groupsProp.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var g in groupsProp.EnumerateArray())
+                        {
+                            var parsed = ParseGroupElement(g);
+                            if (parsed != null)
+                                rawGroups.Add(parsed);
+                        }
+                    }
                 }
             }
             catch
@@ -554,30 +422,159 @@ public static class PenumbraModResolver
             }
         }
 
-        if (v4Meta is { } meta)
+        if (!parsedV4)
         {
-            if (meta.TryGetProperty("DefaultData", out var defaultData) && defaultData.ValueKind == JsonValueKind.Object)
-                MergeFilesObject(defaultData, activeFiles);
+            var defaultPath = Path.Combine(modRoot, "default_mod.json");
+            if (File.Exists(defaultPath))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllBytes(defaultPath));
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                        MergeFilesObject(doc.RootElement, defaultFiles);
+                }
+                catch
+                {
+                }
+            }
 
-            foreach (var group in EnumerateAllGroups(modRoot))
-                ApplyGroup(group, effectiveOptions, activeFiles);
-            return;
-        }
-
-        var defaultPath = Path.Combine(modRoot, "default_mod.json");
-        if (File.Exists(defaultPath))
-        {
             try
             {
-                using var doc = JsonDocument.Parse(File.ReadAllText(defaultPath));
-                MergeFilesObject(doc.RootElement, activeFiles);
+                foreach (var groupFile in Directory.EnumerateFiles(modRoot, "group_*.json", SearchOption.TopDirectoryOnly))
+                {
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(File.ReadAllBytes(groupFile));
+                        var parsed = ParseGroupElement(doc.RootElement);
+                        if (parsed != null)
+                            rawGroups.Add(parsed);
+                    }
+                    catch
+                    {
+                    }
+                }
             }
             catch
             {
             }
         }
 
-        foreach (var group in EnumerateAllGroups(modRoot))
+        var groups = rawGroups.OrderBy(g => g.Priority).ToList();
+        var groupMetadata = new List<ModGroupMetadata>(groups.Count);
+        ModMusicGroupInfo? musicGroup = null;
+
+        foreach (var g in groups)
+        {
+            var metaDefaults = g.DefaultSelectedOptions;
+            if (!g.IsMulti && metaDefaults.Count == 0 && g.OptionNames.Count > 0)
+                metaDefaults = new List<string> { g.OptionNames[0] };
+
+            groupMetadata.Add(new ModGroupMetadata(
+                g.GroupName, g.IsMulti, g.GroupType, g.Description, g.OptionNames, metaDefaults));
+
+            if (musicGroup == null)
+                musicGroup = TryBuildMusicGroup(g);
+        }
+
+        return new ParsedModData(defaultFiles, groups, musicGroup, groupMetadata);
+    }
+
+    private static ParsedGroup? ParseGroupElement(JsonElement group)
+    {
+        if (group.ValueKind != JsonValueKind.Object)
+            return null;
+        if (!group.TryGetProperty("Name", out var nameProp))
+            return null;
+        var groupName = nameProp.GetString() ?? "";
+        if (string.IsNullOrWhiteSpace(groupName))
+            return null;
+
+        var groupTypeStr = group.TryGetProperty("Type", out var t) ? (t.GetString() ?? "Single") : "Single";
+        int groupType = groupTypeStr.ToLowerInvariant() switch
+        {
+            "multi" => 1,
+            "imc" => 2,
+            "combining" => 3,
+            _ => 0,
+        };
+        bool isMulti = groupType == 1;
+        var description = group.TryGetProperty("Description", out var d) ? (d.GetString() ?? "") : "";
+        int priority = GetGroupPriority(group);
+
+        var options = new List<ParsedOption>();
+        var optionNames = new List<string>();
+        if (group.TryGetProperty("Options", out var optsProp) && optsProp.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var opt in optsProp.EnumerateArray())
+            {
+                if (opt.ValueKind != JsonValueKind.Object)
+                    continue;
+                var optName = opt.TryGetProperty("Name", out var n) ? n.GetString() : null;
+                var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                MergeFilesObject(opt, files);
+                bool hasScd = OptionContainsScd(opt);
+                options.Add(new ParsedOption(optName ?? "", files, hasScd));
+                if (!string.IsNullOrWhiteSpace(optName))
+                    optionNames.Add(optName);
+            }
+        }
+
+        var defaultIndices = GetDefaultIndices(group, isMulti);
+        var defaultSelected = new List<string>();
+        foreach (var idx in defaultIndices)
+        {
+            if (idx >= 0 && idx < options.Count && !string.IsNullOrEmpty(options[idx].Name))
+                defaultSelected.Add(options[idx].Name);
+        }
+
+        return new ParsedGroup(
+            groupName, isMulti, groupType, description, priority, defaultIndices, defaultSelected, optionNames, options);
+    }
+
+    private static ModMusicGroupInfo? TryBuildMusicGroup(ParsedGroup group)
+    {
+        var onOptions = new List<string>();
+        var offCandidates = new List<string>();
+
+        foreach (var opt in group.Options)
+        {
+            if (string.IsNullOrWhiteSpace(opt.Name))
+                continue;
+
+            if (opt.HasScd)
+                onOptions.Add(opt.Name);
+            else
+                offCandidates.Add(opt.Name);
+        }
+
+        if (onOptions.Count == 0)
+            return null;
+
+        string? offOption = null;
+        if (!group.IsMulti)
+        {
+            if (offCandidates.Count == 0)
+                return null;
+
+            offOption = offCandidates.FirstOrDefault(o =>
+                o.Equals("Off", StringComparison.OrdinalIgnoreCase) ||
+                o.Equals("None", StringComparison.OrdinalIgnoreCase) ||
+                o.Equals("Mute", StringComparison.OrdinalIgnoreCase) ||
+                o.Equals("Disabled", StringComparison.OrdinalIgnoreCase)) ?? offCandidates[0];
+        }
+
+        return new ModMusicGroupInfo(group.GroupName, group.IsMulti, onOptions, offOption, new List<string>(group.DefaultSelectedOptions));
+    }
+
+    private static void CollectActiveFileMappings(
+        ParsedModData modData,
+        Dictionary<string, List<string>> effectiveOptions,
+        Dictionary<string, string> activeFiles)
+    {
+        foreach (var (gamePath, diskRel) in modData.DefaultFiles)
+            activeFiles[gamePath] = diskRel;
+
+        foreach (var group in modData.Groups)
             ApplyGroup(group, effectiveOptions, activeFiles);
     }
 
@@ -612,43 +609,35 @@ public static class PenumbraModResolver
     }
 
     private static void ApplyGroup(
-        JsonElement group,
+        ParsedGroup group,
         Dictionary<string, List<string>> effectiveOptions,
         Dictionary<string, string> activeFiles)
     {
-        if (!group.TryGetProperty("Name", out var nameProp))
-            return;
-        var groupName = nameProp.GetString() ?? "";
-        var groupType = group.TryGetProperty("Type", out var t) ? (t.GetString() ?? "Single") : "Single";
-        bool isMulti = string.Equals(groupType, "Multi", StringComparison.OrdinalIgnoreCase);
-
-        if (!group.TryGetProperty("Options", out var optsProp) || optsProp.ValueKind != JsonValueKind.Array)
-            return;
-
         List<int>? selectedIndices = null;
-        if (effectiveOptions.TryGetValue(groupName, out var selectedNames) && selectedNames.Count > 0)
+        if (effectiveOptions.TryGetValue(group.GroupName, out var selectedNames) && selectedNames.Count > 0)
         {
             selectedIndices = new List<int>();
-            int idx = 0;
-            foreach (var opt in optsProp.EnumerateArray())
+            for (int idx = 0; idx < group.Options.Count; idx++)
             {
-                var optName = opt.TryGetProperty("Name", out var n) ? n.GetString() : null;
-                if (optName != null && selectedNames.Any(s => string.Equals(s, optName, StringComparison.OrdinalIgnoreCase)))
+                var optName = group.Options[idx].Name;
+                if (!string.IsNullOrEmpty(optName) &&
+                    selectedNames.Any(s => string.Equals(s, optName, StringComparison.OrdinalIgnoreCase)))
+                {
                     selectedIndices.Add(idx);
-                idx++;
+                }
             }
-            if (selectedIndices.Count == 0 && !isMulti)
+            if (selectedIndices.Count == 0 && !group.IsMulti)
                 selectedIndices = null;
         }
 
-        selectedIndices ??= GetDefaultIndices(group, isMulti);
+        selectedIndices ??= group.DefaultIndices;
 
-        int oi = 0;
-        foreach (var opt in optsProp.EnumerateArray())
+        foreach (var idx in selectedIndices)
         {
-            if (selectedIndices.Contains(oi) && opt.ValueKind == JsonValueKind.Object)
-                MergeFilesObject(opt, activeFiles);
-            oi++;
+            if (idx < 0 || idx >= group.Options.Count)
+                continue;
+            foreach (var (gamePath, diskRel) in group.Options[idx].Files)
+                activeFiles[gamePath] = diskRel;
         }
     }
 

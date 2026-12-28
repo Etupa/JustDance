@@ -66,7 +66,12 @@ public sealed class ModSettingsWindow : Window
             return;
         }
 
-        var snapshot = playbackService.GetModSettingsSnapshot(entry);
+        var snapshot = playbackService.GetModSettingsSnapshotCached(entry);
+        if (snapshot == null)
+        {
+            ImGui.TextColored(MutedText, "Loading mod settings from Penumbra...");
+            return;
+        }
 
         // Header bar: mod identity + Refresh + Open in Penumbra
         float rightBtnsW = 148f;

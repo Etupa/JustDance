@@ -118,43 +118,43 @@ public static class PapInspector
         if (string.Equals(targetName, carrierName, StringComparison.Ordinal))
             return ((byte[])papData.Clone(), 1, 1);
 
-        var result = (byte[])papData.Clone();
         var targetBytes = Encoding.ASCII.GetBytes(targetName);
         var carrierBytes = Encoding.ASCII.GetBytes(carrierName);
+        byte[]? result = null;
         int replaced = 0;
         int found = 0;
 
-        for (int i = 0; i <= result.Length - targetBytes.Length; i++)
+        ReadOnlySpan<byte> source = papData;
+        int searchStart = 0;
+
+        while (searchStart <= source.Length - targetBytes.Length)
         {
-            bool match = true;
-            for (int j = 0; j < targetBytes.Length; j++)
-            {
-                if (result[i + j] != targetBytes[j])
-                {
-                    match = false;
-                    break;
-                }
-            }
-            if (!match)
-                continue;
+            int rel = source[searchStart..].IndexOf(targetBytes);
+            if (rel < 0)
+                break;
+
+            int i = searchStart + rel;
+            searchStart = i + 1;
 
             // Require null terminator after the match so partial substrings are never touched.
-            if (i + targetBytes.Length < result.Length && result[i + targetBytes.Length] != 0)
+            if (i + targetBytes.Length < source.Length && source[i + targetBytes.Length] != 0)
                 continue;
 
             found++;
 
             int available = targetBytes.Length;
-            while (i + available < result.Length && result[i + available] == 0)
+            while (i + available < source.Length && source[i + available] == 0)
                 available++;
 
             if (carrierBytes.Length + 1 <= available)
             {
+                result ??= (byte[])papData.Clone();
                 Array.Copy(carrierBytes, 0, result, i, carrierBytes.Length);
-                for (int j = carrierBytes.Length; j < available; j++)
-                    result[i + j] = 0;
+                Array.Clear(result, i + carrierBytes.Length, available - carrierBytes.Length);
                 replaced++;
             }
+
+            searchStart = i + available;
         }
 
         if (found == 0 || replaced == 0)

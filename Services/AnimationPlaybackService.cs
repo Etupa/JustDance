@@ -126,11 +126,25 @@ public sealed class AnimationPlaybackService : IDisposable
     private readonly Dictionary<ushort, List<TimelineEntry>> emoteIdToTimelines = new();
     private readonly HashSet<ushort> ineligibleCarrierIds = new();
     private readonly Dictionary<string, bool> timelineKeyLoopHints = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string> carrierPapNameCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string?> carrierPapNameCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<string>> resolvedEmotePathsCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, CachedSwapPap> rewrittenPapCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ModSettingsSnapshot> modSettingsCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> inFlightSnapshotRefreshes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object snapshotRefreshLock = new();
+    private int refreshMusicGeneration;
+
+    private static readonly TimeSpan ModSettingsCacheTtl = TimeSpan.FromSeconds(5.0);
 
     private readonly SemaphoreSlim transitionLock = new(1, 1);
     private CancellationTokenSource? activeTransitionCts;
+
+    private sealed record CachedSwapPap(
+        long SourceLength,
+        DateTime SourceLastWriteUtc,
+        string AnimName,
+        string CacheFileName,
+        string CachePath);
 
     private sealed record SwapProbeTarget(string GamePath, string ExpectedToken, bool ExactFileName);
 
@@ -146,9 +160,11 @@ public sealed class AnimationPlaybackService : IDisposable
         bool StartWithLoop);
 
     private bool swapModRegistered;
-    private bool usingTempModFallback;
+    private bool usingTempMod;
     private int swapPriority;
     private int priorityNonce;
+    private int activeTempModPriority;
+    private Guid activeTempModCollectionId = Guid.Empty;
     private Guid swapCollectionId = Guid.Empty;
     private string? lastDeployedSlot0File;
     private string? lastDeployedSlot1File;
@@ -282,71 +298,229 @@ public sealed class AnimationPlaybackService : IDisposable
     }
 
     /// <summary>
-    /// Refreshes cached speaker states from Penumbra and clears the mod-settings snapshot cache.
+    /// Refreshes cached speaker states from Penumbra asynchronously in time-sliced batches
+    /// so opening the window never hitches the game frame.
     /// </summary>
-    public void RefreshModOptionStates()
+    public void RefreshModOptionStatesAsync()
     {
-        modSettingsCache.Clear();
+        var generation = Interlocked.Increment(ref refreshMusicGeneration);
 
-        if (!penumbraService.EnsureAvailable())
-            return;
-
-        var modRootDir = penumbraService.GetModDirectory();
-        if (string.IsNullOrWhiteSpace(modRootDir))
-            return;
-
-        var (ok, collectionId, _) = penumbraService.GetCurrentCollection();
-        if (!ok || collectionId == Guid.Empty)
-            return;
-
-        bool changed = false;
-        foreach (var entry in configuration.Entries)
+        Task.Run(async () =>
         {
-            if (!entry.HasMusicToggle || string.IsNullOrEmpty(entry.MusicGroupName))
-                continue;
-
-            var modDirPath = Path.Combine(modRootDir, entry.ModDirectory);
-            var (got, _, _, opts) = penumbraService.GetCurrentModSettings(collectionId, entry.ModDirectory, entry.ModName);
-            var selected = PenumbraModResolver.GetEffectiveGroupSelection(modDirPath, entry.MusicGroupName, got ? opts : null);
-            var activeOn = selected.FirstOrDefault(s => entry.MusicOnOptions.Contains(s, StringComparer.OrdinalIgnoreCase));
-            bool enabled = activeOn != null;
-
-            if (entry.IsMusicEnabled != enabled)
+            try
             {
-                entry.IsMusicEnabled = enabled;
-                changed = true;
+                var (available, modRootDir, collection, targets) = await framework.RunOnFrameworkThread(() =>
+                {
+                    if (!penumbraService.EnsureAvailable())
+                        return (false, (string?)null, (false, Guid.Empty, ""), new List<(DanceEntry Entry, string ModDirPath)>());
+
+                    var root = penumbraService.GetModDirectory();
+                    if (string.IsNullOrWhiteSpace(root))
+                        return (false, (string?)null, (false, Guid.Empty, ""), new List<(DanceEntry Entry, string ModDirPath)>());
+
+                    var coll = penumbraService.GetCurrentCollection();
+                    var list = configuration.Entries
+                        .Where(e => e.HasMusicToggle && !string.IsNullOrEmpty(e.MusicGroupName))
+                        .Select(e => (e, Path.Combine(root, e.ModDirectory)))
+                        .ToList();
+                    return (true, root, coll, list);
+                });
+
+                if (!available || generation != refreshMusicGeneration || !collection.Item1 || collection.Item2 == Guid.Empty || targets.Count == 0)
+                    return;
+
+                var collectionId = collection.Item2;
+                var settingsByEntry = new List<(DanceEntry Entry, string ModDirPath, bool Got, Dictionary<string, List<string>> Opts)>(targets.Count);
+
+                int idx = 0;
+                while (idx < targets.Count)
+                {
+                    if (generation != refreshMusicGeneration)
+                        return;
+
+                    idx = await framework.RunOnFrameworkThread(() =>
+                    {
+                        var sw = Stopwatch.StartNew();
+                        int i = idx;
+                        while (i < targets.Count)
+                        {
+                            var (entry, modDirPath) = targets[i++];
+                            var (got, _, _, opts) = penumbraService.GetCurrentModSettings(collectionId, entry.ModDirectory, entry.ModName);
+                            settingsByEntry.Add((entry, modDirPath, got, opts));
+
+                            if (sw.Elapsed.TotalMilliseconds >= 2.0)
+                                break;
+                        }
+                        return i;
+                    });
+                }
+
+                if (generation != refreshMusicGeneration)
+                    return;
+
+                var updates = new List<(DanceEntry Entry, bool Enabled, string? ActiveOn)>();
+                foreach (var (entry, modDirPath, got, opts) in settingsByEntry)
+                {
+                    var selected = PenumbraModResolver.GetEffectiveGroupSelection(modDirPath, entry.MusicGroupName, got ? opts : null);
+                    var activeOn = selected.FirstOrDefault(s => entry.MusicOnOptions.Contains(s, StringComparer.OrdinalIgnoreCase));
+                    updates.Add((entry, activeOn != null, activeOn));
+                }
+
+                await framework.RunOnFrameworkThread(() =>
+                {
+                    if (generation != refreshMusicGeneration)
+                        return;
+
+                    bool changed = false;
+                    foreach (var (entry, enabled, activeOn) in updates)
+                    {
+                        if (entry.IsMusicEnabled != enabled)
+                        {
+                            entry.IsMusicEnabled = enabled;
+                            changed = true;
+                        }
+                        if (!string.IsNullOrEmpty(activeOn) && entry.PreferredMusicOption != activeOn)
+                        {
+                            entry.PreferredMusicOption = activeOn;
+                            changed = true;
+                        }
+                    }
+
+                    if (changed)
+                        configuration.Save();
+                });
             }
-            if (!string.IsNullOrEmpty(activeOn) && entry.PreferredMusicOption != activeOn)
+            catch (Exception ex)
             {
-                entry.PreferredMusicOption = activeOn;
-                changed = true;
+                log.Debug($"[Playback] Async music state refresh failed: {ex.Message}");
             }
+        });
+    }
+
+    /// <summary>
+    /// Returns the cached mod-settings snapshot immediately without blocking the UI thread,
+    /// triggering a background refresh when missing or stale.
+    /// </summary>
+    public ModSettingsSnapshot? GetModSettingsSnapshotCached(DanceEntry entry)
+    {
+        if (modSettingsCache.TryGetValue(entry.ModDirectory, out var cached))
+        {
+            if ((DateTime.UtcNow - cached.FetchedAtUtc) >= ModSettingsCacheTtl)
+                TriggerSnapshotRefreshAsync(entry);
+            return cached;
         }
 
-        if (changed)
-            configuration.Save();
+        TriggerSnapshotRefreshAsync(entry);
+        return null;
+    }
+
+    private void TriggerSnapshotRefreshAsync(DanceEntry entry)
+    {
+        lock (snapshotRefreshLock)
+        {
+            if (!inFlightSnapshotRefreshes.Add(entry.ModDirectory))
+                return;
+        }
+
+        var entryCopy = (entry.ModDirectory, entry.ModName);
+        Task.Run(async () =>
+        {
+            try
+            {
+                var (ok, collectionId, collectionName, modRootDir, gotCurrent, isEnabled, priority, currentOpts, available) =
+                    await framework.RunOnFrameworkThread(() =>
+                    {
+                        var (collOk, collId, collName) = penumbraService.GetCurrentCollection();
+                        var root = penumbraService.GetModDirectory();
+                        if (!collOk || collId == Guid.Empty || string.IsNullOrWhiteSpace(root))
+                            return (false, Guid.Empty, "", (string?)null, false, false, 0, new Dictionary<string, List<string>>(),
+                                (IReadOnlyDictionary<string, (string[] Options, int GroupType)>)new Dictionary<string, (string[], int)>());
+
+                        var (got, en, prio, opts) = penumbraService.GetCurrentModSettings(collId, entryCopy.ModDirectory, entryCopy.ModName);
+                        var avail = penumbraService.GetAvailableModSettings(entryCopy.ModDirectory, entryCopy.ModName);
+                        return (true, collId, collName, root, got, en, prio, opts, avail);
+                    });
+
+                var snapshot = !ok || string.IsNullOrWhiteSpace(modRootDir)
+                    ? new ModSettingsSnapshot { IsValid = false, FetchedAtUtc = DateTime.UtcNow }
+                    : BuildSnapshotFromData(
+                        collectionId,
+                        collectionName,
+                        Path.Combine(modRootDir, entryCopy.ModDirectory),
+                        gotCurrent,
+                        isEnabled,
+                        priority,
+                        gotCurrent ? currentOpts : null,
+                        available);
+
+                await framework.RunOnFrameworkThread(() =>
+                {
+                    modSettingsCache[entryCopy.ModDirectory] = snapshot;
+                });
+            }
+            catch (Exception ex)
+            {
+                log.Debug($"[Playback] Background snapshot refresh failed for '{entryCopy.ModDirectory}': {ex.Message}");
+            }
+            finally
+            {
+                lock (snapshotRefreshLock)
+                {
+                    inFlightSnapshotRefreshes.Remove(entryCopy.ModDirectory);
+                }
+            }
+        });
     }
 
     public ModSettingsSnapshot GetModSettingsSnapshot(DanceEntry entry, bool forceRefresh = false)
     {
         if (!forceRefresh &&
             modSettingsCache.TryGetValue(entry.ModDirectory, out var cached) &&
-            (DateTime.UtcNow - cached.FetchedAtUtc).TotalSeconds < 1.5)
+            (DateTime.UtcNow - cached.FetchedAtUtc) < ModSettingsCacheTtl)
         {
             return cached;
+        }
+
+        if (forceRefresh)
+        {
+            var root = penumbraService.GetModDirectory();
+            if (!string.IsNullOrWhiteSpace(root))
+                PenumbraModResolver.InvalidateCache(Path.Combine(root, entry.ModDirectory));
         }
 
         var (ok, collectionId, collectionName) = penumbraService.GetCurrentCollection();
         var modRootDir = penumbraService.GetModDirectory();
         if (!ok || collectionId == Guid.Empty || string.IsNullOrWhiteSpace(modRootDir))
-            return new ModSettingsSnapshot { IsValid = false };
+            return new ModSettingsSnapshot { IsValid = false, FetchedAtUtc = DateTime.UtcNow };
 
         var modDirPath = Path.Combine(modRootDir, entry.ModDirectory);
         var (gotCurrent, isEnabled, priority, currentOpts) =
             penumbraService.GetCurrentModSettings(collectionId, entry.ModDirectory, entry.ModName);
-        var effectiveOpts = gotCurrent ? currentOpts : null;
-
         var available = penumbraService.GetAvailableModSettings(entry.ModDirectory, entry.ModName);
+
+        var snapshot = BuildSnapshotFromData(
+            collectionId,
+            collectionName,
+            modDirPath,
+            gotCurrent,
+            isEnabled,
+            priority,
+            gotCurrent ? currentOpts : null,
+            available);
+        modSettingsCache[entry.ModDirectory] = snapshot;
+        return snapshot;
+    }
+
+    private static ModSettingsSnapshot BuildSnapshotFromData(
+        Guid collectionId,
+        string collectionName,
+        string modDirPath,
+        bool gotCurrent,
+        bool isEnabled,
+        int priority,
+        IReadOnlyDictionary<string, List<string>>? effectiveOpts,
+        IReadOnlyDictionary<string, (string[] Options, int GroupType)> available)
+    {
         var metaGroups = PenumbraModResolver.GetModGroupsMetadata(modDirPath);
 
         var groups = new List<ModOptionGroupView>();
@@ -406,7 +580,7 @@ public sealed class AnimationPlaybackService : IDisposable
             });
         }
 
-        var snapshot = new ModSettingsSnapshot
+        return new ModSettingsSnapshot
         {
             IsValid = true,
             CollectionId = collectionId,
@@ -416,8 +590,6 @@ public sealed class AnimationPlaybackService : IDisposable
             Groups = groups,
             FetchedAtUtc = DateTime.UtcNow,
         };
-        modSettingsCache[entry.ModDirectory] = snapshot;
-        return snapshot;
     }
 
     public void InvalidateModSettingsCache(string? modDirectory = null)
@@ -817,7 +989,30 @@ public sealed class AnimationPlaybackService : IDisposable
         CancellationToken token,
         Action<string>? onError)
     {
-        var (gotCollection, collectionId, collectionName) = penumbraService.GetCurrentCollection();
+        bool gotCollection = false;
+        Guid collectionId = Guid.Empty;
+        string collectionName = "";
+        bool gotSettings = false;
+        int currentModPriority = 0;
+        Dictionary<string, List<string>> currentOptions = new();
+        string? playerRaceCode = null;
+        ushort currentEmoteId = 0;
+        CharacterModes currentMode = CharacterModes.Normal;
+
+        await framework.RunOnFrameworkThread(() =>
+        {
+            (gotCollection, collectionId, collectionName) = penumbraService.GetCurrentCollection();
+            if (gotCollection && collectionId != Guid.Empty)
+            {
+                (gotSettings, _, currentModPriority, currentOptions) = penumbraService.GetCurrentModSettings(
+                    collectionId, entry.ModDirectory, entry.ModName);
+            }
+
+            playerRaceCode = GetPlayerRaceCode();
+            currentEmoteId = ReadCurrentEmoteId();
+            currentMode = ReadCharacterMode();
+        });
+
         if (!gotCollection || collectionId == Guid.Empty)
         {
             const string msg = "Could not determine active Penumbra collection.";
@@ -826,9 +1021,7 @@ public sealed class AnimationPlaybackService : IDisposable
             return;
         }
 
-        // Read user's current Penumbra settings for this mod.
-        var (gotSettings, _, _, currentOptions) = penumbraService.GetCurrentModSettings(
-            collectionId, entry.ModDirectory, entry.ModName);
+        token.ThrowIfCancellationRequested();
 
         if (entry.HasMusicToggle && !string.IsNullOrEmpty(entry.MusicGroupName))
         {
@@ -838,19 +1031,6 @@ public sealed class AnimationPlaybackService : IDisposable
             if (!string.IsNullOrEmpty(activeOn))
                 entry.PreferredMusicOption = activeOn;
         }
-
-        string? playerRaceCode = null;
-        ushort currentEmoteId = 0;
-        CharacterModes currentMode = CharacterModes.Normal;
-
-        await framework.RunOnFrameworkThread(() =>
-        {
-            playerRaceCode = GetPlayerRaceCode();
-            currentEmoteId = ReadCurrentEmoteId();
-            currentMode = ReadCharacterMode();
-        });
-
-        token.ThrowIfCancellationRequested();
 
         var optionsSignature = BuildOptionsSignature(currentOptions);
 
@@ -871,8 +1051,8 @@ public sealed class AnimationPlaybackService : IDisposable
             return;
         }
 
-        var loopBytes = await File.ReadAllBytesAsync(resolved.LoopPapPath, token);
-        var loopAnimName = PapInspector.ReadPrimaryAnimationName(loopBytes);
+        var loopHeader = PapInspector.ReadHeader(resolved.LoopPapPath);
+        var loopAnimName = PapInspector.SelectPrimaryAnimationName(loopHeader.AnimationNames);
         if (string.IsNullOrEmpty(loopAnimName))
         {
             const string msg = "Could not read animation name from loop .pap.";
@@ -881,14 +1061,16 @@ public sealed class AnimationPlaybackService : IDisposable
             return;
         }
 
-        byte[]? startBytes = null;
+        string? startPapPath = !string.IsNullOrEmpty(resolved.StartPapPath) && File.Exists(resolved.StartPapPath)
+            ? resolved.StartPapPath
+            : null;
         string? startAnimName = null;
-        if (!string.IsNullOrEmpty(resolved.StartPapPath) && File.Exists(resolved.StartPapPath))
+        if (startPapPath != null)
         {
-            startBytes = await File.ReadAllBytesAsync(resolved.StartPapPath, token);
-            startAnimName = PapInspector.ReadPrimaryAnimationName(startBytes);
+            var startHeader = PapInspector.ReadHeader(startPapPath);
+            startAnimName = PapInspector.SelectPrimaryAnimationName(startHeader.AnimationNames);
             if (string.IsNullOrEmpty(startAnimName))
-                startBytes = null;
+                startPapPath = null;
         }
 
         bool needsLoop = InferShouldLoop(entry, resolved, loopAnimName);
@@ -899,7 +1081,7 @@ public sealed class AnimationPlaybackService : IDisposable
 
         await framework.RunOnFrameworkThread(() =>
         {
-            if (startBytes != null && startAnimName != null)
+            if (startPapPath != null && startAnimName != null)
             {
                 carrier = FindStartAndLoopCarrier(startAnimName.Length, loopAnimName.Length, currentEmoteId);
                 if (carrier == null)
@@ -926,13 +1108,16 @@ public sealed class AnimationPlaybackService : IDisposable
         }
 
         priorityNonce ^= 1;
-        int overridePriority = penumbraService.GetOverridePriority(collectionId, SwapModName) + priorityNonce;
+        int overridePriority = await penumbraService.GetOverridePriorityAsync(
+            framework, collectionId, SwapModName, currentModPriority, token) + priorityNonce;
 
-        if (startBytes != null && startAnimName != null && !useSequentialStartFallback)
+        token.ThrowIfCancellationRequested();
+
+        if (startPapPath != null && startAnimName != null && !useSequentialStartFallback)
         {
-            var (patchedLoop, rep0, _) = PapInspector.RewriteAnimationName(loopBytes, loopAnimName, carrier.Slot0PapName);
-            var (patchedStart, rep1, _) = PapInspector.RewriteAnimationName(startBytes, startAnimName, carrier.Slot1PapName!);
-            if (patchedLoop == null || rep0 == 0 || patchedStart == null || rep1 == 0)
+            var slot0Cache = await GetOrBuildSwapPapAsync(resolved.LoopPapPath, loopAnimName, carrier.Slot0PapName, "jd_", token);
+            var slot1Cache = await GetOrBuildSwapPapAsync(startPapPath, startAnimName, carrier.Slot1PapName!, "jd_s1_", token);
+            if (slot0Cache == null || slot1Cache == null)
             {
                 const string msg = "Failed to patch Start/Loop .pap animation names.";
                 LastError = msg;
@@ -946,7 +1131,10 @@ public sealed class AnimationPlaybackService : IDisposable
             await framework.RunOnFrameworkThread(ReleasePreloadedHandles);
             preparedState = null;
 
-            if (!await DeployModAndSwapAsync(collectionId, entry, currentOptions, resolved.ActiveScdGamePaths, carrier, patchedLoop, patchedStart, overridePriority, token))
+            if (!await DeployModAndSwapAsync(
+                    collectionId, entry, currentOptions, resolved.ActiveScdGamePaths, playerRaceCode,
+                    carrier, slot0Cache.CacheFileName, slot0Cache.CachePath,
+                    slot1Cache.CacheFileName, slot1Cache.CachePath, overridePriority, token))
             {
                 const string msg = "Failed to register Penumbra override.";
                 LastError = msg;
@@ -954,10 +1142,10 @@ public sealed class AnimationPlaybackService : IDisposable
                 return;
             }
         }
-        else if (useSequentialStartFallback && startBytes != null && startAnimName != null && sequentialStartCarrier != null)
+        else if (useSequentialStartFallback && startPapPath != null && startAnimName != null && sequentialStartCarrier != null)
         {
-            var (patchedStart, repS, _) = PapInspector.RewriteAnimationName(startBytes, startAnimName, sequentialStartCarrier.Slot0PapName);
-            if (patchedStart != null && repS > 0)
+            var startCache = await GetOrBuildSwapPapAsync(startPapPath, startAnimName, sequentialStartCarrier.Slot0PapName, "jd_", token);
+            if (startCache != null)
             {
                 await StopIfRequiredAsync(currentMode, currentEmoteId, sequentialStartCarrier.EmoteId, token);
                 token.ThrowIfCancellationRequested();
@@ -965,10 +1153,12 @@ public sealed class AnimationPlaybackService : IDisposable
                 await framework.RunOnFrameworkThread(ReleasePreloadedHandles);
                 preparedState = null;
 
-                if (await DeployModAndSwapAsync(collectionId, entry, currentOptions, resolved.ActiveScdGamePaths, sequentialStartCarrier, patchedStart, null, overridePriority, token))
+                if (await DeployModAndSwapAsync(
+                        collectionId, entry, currentOptions, resolved.ActiveScdGamePaths, playerRaceCode,
+                        sequentialStartCarrier, startCache.CacheFileName, startCache.CachePath,
+                        null, null, overridePriority, token))
                 {
                     await WaitForSwapReadyAsync(token);
-                    PruneObsoleteSwapFiles();
                     await PreloadCarrierPapsAsync(sequentialStartCarrier, hasSlot1: false, token);
                     token.ThrowIfCancellationRequested();
 
@@ -1005,9 +1195,12 @@ public sealed class AnimationPlaybackService : IDisposable
             await framework.RunOnFrameworkThread(ReleasePreloadedHandles);
             preparedState = null;
 
-            var (patchedLoop, rep0, _) = PapInspector.RewriteAnimationName(loopBytes, loopAnimName, carrier.Slot0PapName);
-            if (patchedLoop == null || rep0 == 0 ||
-                !await DeployModAndSwapAsync(collectionId, entry, currentOptions, resolved.ActiveScdGamePaths, carrier, patchedLoop, null, overridePriority, token))
+            var loopCache = await GetOrBuildSwapPapAsync(resolved.LoopPapPath, loopAnimName, carrier.Slot0PapName, "jd_", token);
+            if (loopCache == null ||
+                !await DeployModAndSwapAsync(
+                    collectionId, entry, currentOptions, resolved.ActiveScdGamePaths, playerRaceCode,
+                    carrier, loopCache.CacheFileName, loopCache.CachePath,
+                    null, null, overridePriority, token))
             {
                 const string msg = "Failed to deploy Loop animation.";
                 LastError = msg;
@@ -1017,8 +1210,8 @@ public sealed class AnimationPlaybackService : IDisposable
         }
         else
         {
-            var (patchedLoop, rep0, _) = PapInspector.RewriteAnimationName(loopBytes, loopAnimName, carrier.Slot0PapName);
-            if (patchedLoop == null || rep0 == 0)
+            var slot0Cache = await GetOrBuildSwapPapAsync(resolved.LoopPapPath, loopAnimName, carrier.Slot0PapName, "jd_", token);
+            if (slot0Cache == null)
             {
                 var msg = $"Failed to patch animation name '{loopAnimName}' -> '{carrier.Slot0PapName}'.";
                 LastError = msg;
@@ -1026,13 +1219,9 @@ public sealed class AnimationPlaybackService : IDisposable
                 return;
             }
 
-            byte[]? slot1SuppressBytes = null;
+            CachedSwapPap? slot1Cache = null;
             if (!string.IsNullOrEmpty(carrier.Slot1Key) && !string.IsNullOrEmpty(carrier.Slot1PapName))
-            {
-                var (rewrittenS1, rep1, _) = PapInspector.RewriteAnimationName(loopBytes, loopAnimName, carrier.Slot1PapName);
-                if (rewrittenS1 != null && rep1 > 0)
-                    slot1SuppressBytes = rewrittenS1;
-            }
+                slot1Cache = await GetOrBuildSwapPapAsync(resolved.LoopPapPath, loopAnimName, carrier.Slot1PapName, "jd_s1_", token);
 
             await StopIfRequiredAsync(currentMode, currentEmoteId, carrier.EmoteId, token);
             token.ThrowIfCancellationRequested();
@@ -1040,7 +1229,10 @@ public sealed class AnimationPlaybackService : IDisposable
             await framework.RunOnFrameworkThread(ReleasePreloadedHandles);
             preparedState = null;
 
-            if (!await DeployModAndSwapAsync(collectionId, entry, currentOptions, resolved.ActiveScdGamePaths, carrier, patchedLoop, slot1SuppressBytes, overridePriority, token))
+            if (!await DeployModAndSwapAsync(
+                    collectionId, entry, currentOptions, resolved.ActiveScdGamePaths, playerRaceCode,
+                    carrier, slot0Cache.CacheFileName, slot0Cache.CachePath,
+                    slot1Cache?.CacheFileName, slot1Cache?.CachePath, overridePriority, token))
             {
                 const string msg = "Failed to register Penumbra override.";
                 LastError = msg;
@@ -1052,7 +1244,8 @@ public sealed class AnimationPlaybackService : IDisposable
         token.ThrowIfCancellationRequested();
 
         var swapReady = await WaitForSwapReadyAsync(token);
-        PruneObsoleteSwapFiles();
+        if (swapModRegistered)
+            PruneObsoleteSwapFiles();
         token.ThrowIfCancellationRequested();
 
         bool hasSlot1 = !useSequentialStartFallback &&
@@ -1072,7 +1265,7 @@ public sealed class AnimationPlaybackService : IDisposable
                 carrier,
                 lastDeployedSlot0File,
                 lastDeployedSlot1File,
-                startBytes != null);
+                startPapPath != null);
         }
 
         ActiveEntryId = entry.Id;
@@ -1082,7 +1275,7 @@ public sealed class AnimationPlaybackService : IDisposable
         endCandidateFrames = 0;
 
         await framework.RunOnFrameworkThread(() => ExecuteEmoteCarrier(carrier.EmoteId, carrier.Command));
-        log.Information($"[Playback] Playing '{entry.Name}' via {carrier.Command} (id={carrier.EmoteId}, start+loop={startBytes != null}, priority={overridePriority}, swapReady={swapReady}, preloaded={preloadedCount}, collection='{collectionName}')");
+        log.Information($"[Playback] Playing '{entry.Name}' via {carrier.Command} (id={carrier.EmoteId}, start+loop={startPapPath != null}, tempMod={usingTempMod}, priority={overridePriority}, swapReady={swapReady}, preloaded={preloadedCount}, collection='{collectionName}')");
 
         var expectedCarrierId = carrier.EmoteId;
         var expectedCommand = carrier.Command;
@@ -1097,6 +1290,45 @@ public sealed class AnimationPlaybackService : IDisposable
             if (ReadCurrentEmoteId() != expectedCarrierId)
                 ExecuteEmoteCarrier(expectedCarrierId, expectedCommand);
         });
+    }
+
+    private async Task<CachedSwapPap?> GetOrBuildSwapPapAsync(
+        string sourcePapPath,
+        string sourceAnimName,
+        string carrierAnimName,
+        string filePrefix,
+        CancellationToken token)
+    {
+        var fi = new FileInfo(sourcePapPath);
+        if (!fi.Exists)
+            return null;
+
+        var cacheKey = $"{sourcePapPath}|{carrierAnimName}";
+        if (rewrittenPapCache.TryGetValue(cacheKey, out var cached) &&
+            cached.SourceLength == fi.Length &&
+            cached.SourceLastWriteUtc == fi.LastWriteTimeUtc &&
+            string.Equals(cached.AnimName, sourceAnimName, StringComparison.Ordinal) &&
+            File.Exists(cached.CachePath))
+        {
+            return cached;
+        }
+
+        var sourceBytes = await File.ReadAllBytesAsync(sourcePapPath, token);
+        var (patched, replaced, _) = PapInspector.RewriteAnimationName(sourceBytes, sourceAnimName, carrierAnimName);
+        if (patched == null || replaced == 0)
+            return null;
+
+        var swapCacheDir = Path.Combine(pluginInterface.GetPluginConfigDirectory(), "swapcache");
+        Directory.CreateDirectory(swapCacheDir);
+
+        var fileName = $"{filePrefix}{PapInspector.ContentTag(patched)}.pap";
+        var cachePath = Path.Combine(swapCacheDir, fileName);
+        if (!File.Exists(cachePath))
+            await File.WriteAllBytesAsync(cachePath, patched, token);
+
+        var entry = new CachedSwapPap(fi.Length, fi.LastWriteTimeUtc, sourceAnimName, fileName, cachePath);
+        rewrittenPapCache[cacheKey] = entry;
+        return entry;
     }
 
     private static string BuildOptionsSignature(Dictionary<string, List<string>> options)
@@ -1259,68 +1491,66 @@ public sealed class AnimationPlaybackService : IDisposable
         DanceEntry entry,
         Dictionary<string, List<string>> currentOptions,
         List<string> activeScdGamePaths,
+        string? playerRaceCode,
         CarrierInfo carrier,
-        byte[] slot0Bytes,
-        byte[]? slot1Bytes,
+        string slot0FileName,
+        string slot0CachePath,
+        string? slot1FileName,
+        string? slot1CachePath,
         int priority,
         CancellationToken token)
     {
-        var swapCacheDir = Path.Combine(pluginInterface.GetPluginConfigDirectory(), "swapcache");
-        Directory.CreateDirectory(swapCacheDir);
-
-        var slot0FileName = $"jd_{PapInspector.ContentTag(slot0Bytes)}.pap";
-        var slot0CachePath = Path.Combine(swapCacheDir, slot0FileName);
-        if (!File.Exists(slot0CachePath))
-            await File.WriteAllBytesAsync(slot0CachePath, slot0Bytes, token);
-
         keptSwapFiles.Clear();
         keptSwapFiles.Add(slot0FileName);
+        if (!string.IsNullOrEmpty(slot1FileName))
+            keptSwapFiles.Add(slot1FileName);
 
-        var allMappings = new Dictionary<string, string>();
+        // Map all race/layer/subfolder paths so Penumbra and sync plugins (e.g. Lightless)
+        // resolve the modded .pap regardless of skeleton inheritance or viewer race.
+        var allMappings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var path in GenerateAllPossiblePaths(carrier.Slot0Key))
             allMappings[path] = slot0CachePath;
 
-        string? slot1FileName = null;
-        if (slot1Bytes != null && !string.IsNullOrEmpty(carrier.Slot1Key))
+        if (!string.IsNullOrEmpty(slot1FileName) && !string.IsNullOrEmpty(slot1CachePath) && !string.IsNullOrEmpty(carrier.Slot1Key))
         {
-            slot1FileName = $"jd_s1_{PapInspector.ContentTag(slot1Bytes)}.pap";
-            var slot1CachePath = Path.Combine(swapCacheDir, slot1FileName);
-            if (!File.Exists(slot1CachePath))
-                await File.WriteAllBytesAsync(slot1CachePath, slot1Bytes, token);
-
-            keptSwapFiles.Add(slot1FileName);
-
             foreach (var path in GenerateAllPossiblePaths(carrier.Slot1Key))
                 allMappings[path] = slot1CachePath;
         }
 
-        // Build exact Penumbra verification probes so WaitForSwapReadyAsync never exits early on a stale mapping.
-        var probes = new List<SwapProbeTarget>();
-        var slot0ProbePaths = await framework.RunOnFrameworkThread(() => ResolveEmotePaths(carrier.Slot0Key));
-        var seenProbePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        void AddSwapProbe(string path, string expectedFile)
+        // Build exact Penumbra verification probes for the player's resolved paths + active .scd paths.
+        var probes = await framework.RunOnFrameworkThread(() =>
         {
-            if (seenProbePaths.Add(path))
-                probes.Add(new SwapProbeTarget(path, expectedFile, ExactFileName: true));
-        }
+            var probeList = new List<SwapProbeTarget>();
+            var seenProbePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        AddSwapProbe($"chara/animation/{carrier.Slot0Key}.pap", slot0FileName);
-        foreach (var p in slot0ProbePaths)
-            AddSwapProbe(p, slot0FileName);
+            void AddProbe(string gamePath, string expectedFile)
+            {
+                var normalized = gamePath.Replace('\\', '/');
+                if (seenProbePaths.Add(normalized))
+                    probeList.Add(new SwapProbeTarget(normalized, expectedFile, ExactFileName: true));
+            }
 
-        if (slot1FileName != null && !string.IsNullOrEmpty(carrier.Slot1Key))
-        {
-            var slot1ProbePaths = await framework.RunOnFrameworkThread(() => ResolveEmotePaths(carrier.Slot1Key));
-            AddSwapProbe($"chara/animation/{carrier.Slot1Key}.pap", slot1FileName);
-            foreach (var p in slot1ProbePaths)
-                AddSwapProbe(p, slot1FileName);
-        }
+            var slot0Paths = ResolveEmotePaths(carrier.Slot0Key, playerRaceCode);
+            AddProbe($"chara/animation/{carrier.Slot0Key}.pap", slot0FileName);
+            foreach (var p in slot0Paths)
+                AddProbe(p, slot0FileName);
 
-        foreach (var scdPath in activeScdGamePaths.Take(4))
-        {
-            if (seenProbePaths.Add(scdPath))
-                probes.Add(new SwapProbeTarget(scdPath, entry.ModDirectory, ExactFileName: false));
-        }
+            if (!string.IsNullOrEmpty(slot1FileName) && !string.IsNullOrEmpty(carrier.Slot1Key))
+            {
+                var slot1Paths = ResolveEmotePaths(carrier.Slot1Key, playerRaceCode);
+                AddProbe($"chara/animation/{carrier.Slot1Key}.pap", slot1FileName);
+                foreach (var p in slot1Paths)
+                    AddProbe(p, slot1FileName);
+            }
+
+            foreach (var scdPath in activeScdGamePaths.Take(2))
+            {
+                if (seenProbePaths.Add(scdPath))
+                    probeList.Add(new SwapProbeTarget(scdPath, entry.ModDirectory, ExactFileName: false));
+            }
+
+            return probeList;
+        });
 
         pendingSwapProbes.Clear();
         pendingSwapProbes.AddRange(probes);
@@ -1329,7 +1559,9 @@ public sealed class AnimationPlaybackService : IDisposable
         swapCollectionId = collectionId;
         swapPriority = priority;
 
-        var penumbraModDir = penumbraService.GetModDirectory();
+        // Primary path: real swap mod inside Penumbra's mod directory so Penumbra and sync plugins
+        // (Lightless/Mare) observe the mod, its files, and ModSettingChanged events properly.
+        var penumbraModDir = await framework.RunOnFrameworkThread(penumbraService.GetModDirectory);
         if (!string.IsNullOrEmpty(penumbraModDir))
         {
             try
@@ -1338,12 +1570,16 @@ public sealed class AnimationPlaybackService : IDisposable
                 Directory.CreateDirectory(realModDir);
 
                 var relMappings = new Dictionary<string, string>();
+                var copiedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var (gamePath, absPath) in allMappings)
                 {
                     var fileName = Path.GetFileName(absPath);
-                    var destPath = Path.Combine(realModDir, fileName);
-                    if (!File.Exists(destPath))
-                        File.Copy(absPath, destPath, overwrite: true);
+                    if (copiedFiles.Add(fileName))
+                    {
+                        var destPath = Path.Combine(realModDir, fileName);
+                        if (!File.Exists(destPath))
+                            File.Copy(absPath, destPath, overwrite: true);
+                    }
                     relMappings[gamePath] = fileName;
                 }
 
@@ -1388,7 +1624,7 @@ public sealed class AnimationPlaybackService : IDisposable
                             collectionId, SwapModName, enabled: true, priority: priority,
                             options: null, modName: SwapModName))
                     {
-                        usingTempModFallback = false;
+                        usingTempMod = false;
                         activeTempMods.Add((collectionId, SwapModName, SwapModName));
                         PersistTempModKeys();
                         return true;
@@ -1410,6 +1646,7 @@ public sealed class AnimationPlaybackService : IDisposable
             }
         }
 
+        // Fallback: Penumbra in-memory temporary mod if the real swap mod cannot be configured.
         return await framework.RunOnFrameworkThread(() =>
         {
             ClearSwapSettingsOnly();
@@ -1427,7 +1664,9 @@ public sealed class AnimationPlaybackService : IDisposable
 
             if (penumbraService.AddTemporaryMod(TempModTag, collectionId, allMappings, priority))
             {
-                usingTempModFallback = true;
+                usingTempMod = true;
+                activeTempModCollectionId = collectionId;
+                activeTempModPriority = priority;
                 PersistTempModKeys();
                 return true;
             }
@@ -1441,11 +1680,19 @@ public sealed class AnimationPlaybackService : IDisposable
         if (!penumbraService.IsAvailable)
         {
             activeTempMods.Clear();
+            usingTempMod = false;
+            activeTempModCollectionId = Guid.Empty;
+            activeTempModPriority = 0;
             return;
         }
 
-        if (usingTempModFallback && swapCollectionId != Guid.Empty)
-            penumbraService.RemoveTemporaryMod(TempModTag, swapCollectionId, swapPriority);
+        if (usingTempMod && activeTempModCollectionId != Guid.Empty)
+        {
+            penumbraService.RemoveTemporaryMod(TempModTag, activeTempModCollectionId, activeTempModPriority);
+            usingTempMod = false;
+            activeTempModCollectionId = Guid.Empty;
+            activeTempModPriority = 0;
+        }
 
         foreach (var (collId, modDir, modName) in activeTempMods)
         {
@@ -1501,8 +1748,8 @@ public sealed class AnimationPlaybackService : IDisposable
 
         if (penumbraService.IsAvailable)
         {
-            if (usingTempModFallback && swapCollectionId != Guid.Empty)
-                penumbraService.RemoveTemporaryMod(TempModTag, swapCollectionId, swapPriority);
+            if (usingTempMod && activeTempModCollectionId != Guid.Empty)
+                penumbraService.RemoveTemporaryMod(TempModTag, activeTempModCollectionId, activeTempModPriority);
 
             foreach (var (collId, modDir, modName) in activeTempMods)
             {
@@ -1511,22 +1758,19 @@ public sealed class AnimationPlaybackService : IDisposable
                 penumbraService.RemoveTemporaryModSettings(collId, modDir, modName);
             }
 
-            if (!deleteFilesOnly)
+            if (!deleteFilesOnly && swapModRegistered)
             {
                 var (ok, currentColl, _) = penumbraService.GetCurrentCollection();
                 if (ok && currentColl != Guid.Empty && currentColl != swapCollectionId)
                     penumbraService.RemoveTemporaryModSettings(currentColl, SwapModName, SwapModName);
-            }
 
-            var penumbraModDir = penumbraService.GetModDirectory();
-            if (!string.IsNullOrEmpty(penumbraModDir))
-            {
-                var realModDir = Path.Combine(penumbraModDir, SwapModName);
-                if (Directory.Exists(realModDir))
+                var penumbraModDir = penumbraService.GetModDirectory();
+                if (!string.IsNullOrEmpty(penumbraModDir))
                 {
-                    try
+                    var realModDir = Path.Combine(penumbraModDir, SwapModName);
+                    if (Directory.Exists(realModDir))
                     {
-                        if (!deleteFilesOnly && swapModRegistered)
+                        try
                         {
                             var metaPath = Path.Combine(realModDir, "meta.json");
                             if (IsV4Meta(metaPath))
@@ -1535,15 +1779,15 @@ public sealed class AnimationPlaybackService : IDisposable
                                 WriteV3ModFiles(realModDir, metaPath, new Dictionary<string, string>());
 
                             penumbraService.ReloadMod(SwapModName, SwapModName);
-                        }
 
-                        foreach (var file in Directory.GetFiles(realModDir, "jd_*.pap"))
-                        {
-                            try { File.Delete(file); } catch { }
+                            foreach (var file in Directory.GetFiles(realModDir, "jd_*.pap"))
+                            {
+                                try { File.Delete(file); } catch { }
+                            }
                         }
-                    }
-                    catch
-                    {
+                        catch
+                        {
+                        }
                     }
                 }
             }
@@ -1554,7 +1798,9 @@ public sealed class AnimationPlaybackService : IDisposable
         if (!deleteFilesOnly)
         {
             swapModRegistered = false;
-            usingTempModFallback = false;
+            usingTempMod = false;
+            activeTempModCollectionId = Guid.Empty;
+            activeTempModPriority = 0;
             swapCollectionId = Guid.Empty;
             swapPriority = 0;
             lastDeployedSlot0File = null;
@@ -1600,38 +1846,24 @@ public sealed class AnimationPlaybackService : IDisposable
         return true;
     }
 
-    private async Task<bool> WaitForSwapReadyAsync(CancellationToken token, int maxMs = 2500)
+    private async Task<bool> WaitForSwapReadyAsync(CancellationToken token, int maxMs = 2000)
     {
         if (pendingSwapProbes.Count == 0)
         {
-            await Task.Delay(150, token);
+            await framework.RunOnFrameworkThread(() => { });
             return false;
         }
 
         var probesSnapshot = pendingSwapProbes.ToList();
         var sw = Stopwatch.StartNew();
-        int consecutiveMatches = 0;
-        const int requiredConsecutiveMatches = 3;
 
         while (sw.ElapsedMilliseconds < maxMs)
         {
             token.ThrowIfCancellationRequested();
 
             bool allMatched = await framework.RunOnFrameworkThread(() => AreAllSwapProbesResolved(probesSnapshot));
-
             if (allMatched)
-            {
-                consecutiveMatches++;
-                if (consecutiveMatches >= requiredConsecutiveMatches)
-                {
-                    await Task.Delay(50, token);
-                    return true;
-                }
-            }
-            else
-            {
-                consecutiveMatches = 0;
-            }
+                return true;
 
             await Task.Delay(16, token);
         }
@@ -1857,17 +2089,22 @@ public sealed class AnimationPlaybackService : IDisposable
             }
         }
 
+        carrierPapNameCache[timelineKey] = null;
         return null;
     }
 
-    private List<string> ResolveEmotePaths(string timelineKey)
+    private List<string> ResolveEmotePaths(string timelineKey, string? raceCode = null)
     {
+        var race = raceCode ?? GetPlayerRaceCode();
+        var cacheKey = $"{race ?? ""}|{timelineKey}";
+        if (resolvedEmotePathsCache.TryGetValue(cacheKey, out var cached))
+            return cached;
+
         var paths = new List<string>();
         var globalPath = $"chara/animation/{timelineKey}.pap";
         if (dataManager.FileExists(globalPath))
             paths.Add(globalPath);
 
-        var race = GetPlayerRaceCode();
         if (race != null)
         {
             foreach (var layer in new[] { "a0001", "a0002" })
@@ -1893,6 +2130,7 @@ public sealed class AnimationPlaybackService : IDisposable
                         if (dataManager.FileExists(p))
                         {
                             paths.Add(p);
+                            resolvedEmotePathsCache[cacheKey] = paths;
                             return paths;
                         }
                     }
@@ -1900,6 +2138,7 @@ public sealed class AnimationPlaybackService : IDisposable
             }
         }
 
+        resolvedEmotePathsCache[cacheKey] = paths;
         return paths;
     }
 
